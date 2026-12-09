@@ -17,6 +17,9 @@
 //   "armed AND trigger down", re-evaluated every pass.
 //   The UI only arms / disarms and edits settings.
 //
+//   Mouse presses are not sent while the cursor is over this window or while a number is
+//   being dragged, so repeating never fights the button the user is holding on the UI.
+//
 // RawInput switch: ON sends keys as hardware scan codes (seen by games that read
 //   RawInput / DirectInput); OFF sends virtual-key events. Mouse buttons are the same.
 // Jitter: given in milliseconds. Each interval is base + u * jitter, u uniform in [-1,1],
@@ -47,8 +50,8 @@ using Shapes = System.Windows.Shapes;
 
 [assembly: System.Reflection.AssemblyTitle("Kitsutsuki")]
 [assembly: System.Reflection.AssemblyProduct("Kitsutsuki")]
-[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.0.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.1.0")]
 
 namespace Kitsutsuki
 {
@@ -71,7 +74,26 @@ namespace Kitsutsuki
         [DllImport("winmm.dll")] public static extern uint timeBeginPeriod(uint p);
         [DllImport("winmm.dll")] public static extern uint timeEndPeriod(uint p);
 
+        [StructLayout(LayoutKind.Sequential)]
+        public struct POINT { public int X, Y; }
+        [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT p);
+        [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT p);
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+        [DllImport("kernel32.dll")] static extern uint GetCurrentProcessId();
+        static readonly uint ownPid = GetCurrentProcessId();
+
         public const int VK_BACK = 0x08, VK_ESCAPE = 0x1B;
+
+        public static bool CursorOverOwnWindow()
+        {
+            POINT p;
+            if (!GetCursorPos(out p)) return false;
+            IntPtr h = WindowFromPoint(p);
+            if (h == IntPtr.Zero) return false;
+            uint pid;
+            GetWindowThreadProcessId(h, out pid);
+            return pid == ownPid;
+        }
 
         public static bool IsDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
     }
@@ -265,6 +287,9 @@ namespace Kitsutsuki
             thread.Start();
         }
 
+        // Set by the UI while a mouse drag that began in our window is in progress.
+        public volatile bool UiBusy;
+
         public RunState State { get { return (RunState)state; } }
         public bool Armed { get { return armed; } }
         // True once after an emergency stop (reading it clears it).
@@ -376,6 +401,16 @@ namespace Kitsutsuki
                     int vk = cfg.FireKey;
                     bool scan = cfg.RawInput;
                     double interval = NextInterval();
+                    // No mouse presses into our own window or during a drag that began there. A press
+                    // we inject ends with a button-up, and the system then treats the button the user is
+                    // physically holding as released: the drag loses the mouse and the next click lands
+                    // on whatever is under the cursor.
+                    if (KeyInfo.IsMouse(vk) && (UiBusy || Native.CursorOverOwnWindow()))
+                    {
+                        next += interval;
+                        if (next < now - interval) next = now;
+                        continue;
+                    }
                     double press = Math.Max(1.0, Math.Min(interval * 0.4, 25.0));
                     Sender.Send(vk, true, scan);
                     try
@@ -561,6 +596,9 @@ namespace Kitsutsuki
 
         public int Value { get { return val; } }
 
+        // Raised with true when a drag starts on any cell and false when it ends.
+        public static Action<bool> Interacting;
+
         // Lowers the ceiling (and the value with it, if needed).
         public void SetMax(int n)
         {
@@ -616,6 +654,7 @@ namespace Kitsutsuki
             if (Editing == this) return;
             pressed = true; dragging = false;
             start = e.GetPosition(this); startVal = val;
+            if (Interacting != null) Interacting(true);
             CaptureMouse();
             e.Handled = true;
         }
@@ -635,6 +674,13 @@ namespace Kitsutsuki
             pressed = false;
             ReleaseMouseCapture();
             if (!dragging) BeginEdit();
+        }
+
+        // The drag also ends when the mouse is taken away (another window activated, Alt+Tab, ...).
+        protected override void OnLostMouseCapture(MouseEventArgs e)
+        {
+            pressed = false;
+            if (Interacting != null) Interacting(false);
         }
 
         protected override void OnMouseWheel(MouseWheelEventArgs e)
@@ -672,6 +718,7 @@ namespace Kitsutsuki
             this.cfg = cfg;
             p = Ui.P;
             engine = new Engine(cfg);
+            NumberCell.Interacting = busy => engine.UiBusy = busy;
 
             Title = "Kitsutsuki";
             WindowStyle = WindowStyle.None;
