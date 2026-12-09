@@ -1,0 +1,4 @@
+# cmd.exe requires CRLF; keep it regardless of clone-side autocrlf settings
+* text=auto
+*.bat text eol=crlf
+*.md text
